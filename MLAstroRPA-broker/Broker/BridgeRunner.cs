@@ -1146,6 +1146,32 @@ namespace MLAstroRPA.Broker
             return request.Confirmed;
         }
 
+        /// <summary>
+        /// Closes every toast on screen. Notification.CloseAll() in NINA.Core does not marshal to the UI thread
+        /// (the Show* methods do), so it is run on the dispatcher: called from this background thread while a
+        /// toast is visible it throws "The calling thread cannot access this object". A failure here must never
+        /// stop the completion, so it is only logged.
+        /// </summary>
+        private static void CloseAllNotifications()
+        {
+            try
+            {
+                var dispatcher = System.Windows.Application.Current?.Dispatcher;
+                if (dispatcher == null || dispatcher.CheckAccess())
+                {
+                    NINA.Core.Utility.Notification.Notification.CloseAll();
+                }
+                else
+                {
+                    dispatcher.Invoke(() => NINA.Core.Utility.Notification.Notification.CloseAll());
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[MLAstro][Broker] Could not close the older notifications: {ex.Message}");
+            }
+        }
+
         private void HandleSessionEnded(BridgeEnvelope envelope)
         {
             var ended = envelope.PayloadAs<BridgeSessionEnded>();
@@ -1303,6 +1329,10 @@ namespace MLAstroRPA.Broker
                 if (measurement.AutoFinishConditionMet || measurement.ConsecutiveBelowTolerance >= BridgeConfirmationsToFinish)
                 {
                     Logger.Info("[MLAstro][Broker] Alignment is within tolerance. Asking TPPA to complete the session.");
+                    // Clear the older toasts BEFORE the request goes out, so the "AUTO PA COMPLETED!" toast TPPA
+                    // shows next is the one the operator reads. TPPA no longer does this itself (isbeorn/
+                    // nina.plugin.polaralignment#32).
+                    CloseAllNotifications();
                     await _client.PublishAsync(BridgeKind.RequestCompletion,
                                                SessionId,
                                                new BridgeCompletionRequest
