@@ -146,6 +146,13 @@ namespace MLAstroRPA.Services
         public event EventHandler<string>? CompletionReceived;
         public event EventHandler<DriverErrorState>? ErrorStateChanged;
 
+        /// <summary>
+        /// Raised with the reply text when the firmware refuses a command ("error: Not homed", "error: Busy", ...).
+        /// Raised on the receive thread. Over the wireless link the firmware answers a refused align with an
+        /// `alert` instead, which <see cref="InjectCommandRefusal"/> turns into the same reply.
+        /// </summary>
+        public event EventHandler<string>? CommandRefused;
+
         private DriverErrorState _errorState = DriverErrorState.Clean;
 
         /// <summary>
@@ -442,6 +449,13 @@ namespace MLAstroRPA.Services
         /// Cached so the broker side can read the device state without subscribing to the UI pipeline.
         /// </summary>
         public TelemetryData? LastTelemetry { get; private set; }
+
+        /// <summary>
+        /// Home status the firmware last reported (token Home: 1 = homed, 0 = not homed), or null while it has not
+        /// reported one on this link. Kept apart from <see cref="LastTelemetry"/> so a line without the token does
+        /// not make the device look un-homed.
+        /// </summary>
+        public bool? IsDeviceHomed { get; private set; }
 
         /// <summary>Firmware STATUS token of the last telemetry ("READY", "MOVING", "ALIGNING", ...) - empty while unknown.</summary>
         public string DeviceStatus => LastTelemetry?.Status ?? string.Empty;
@@ -1080,6 +1094,9 @@ namespace MLAstroRPA.Services
 
         public void Disconnect()
         {
+            // The next link reports its own home status.
+            IsDeviceHomed = null;
+
             // The wireless transport is running -> release control and close the WebSocket (the COM port is untouched).
             if (WirelessActive)
             {
@@ -1455,6 +1472,7 @@ namespace MLAstroRPA.Services
             {
                 LogReceivedLine(line);
                 ResolvePendingCommand(success: false);
+                RaiseCommandRefused(line);
                 SignalAnyResponse();
                 return;
             }
@@ -1504,6 +1522,24 @@ namespace MLAstroRPA.Services
                 Logger.Info("[MLAstro] DISCONNECTED signal received from device - auto disconnecting");
                 Application.Current?.Dispatcher?.BeginInvoke(new Action(Disconnect));
             }
+        }
+
+        /// <summary>
+        /// Reports a command the firmware refused over the wireless link, in the shape of the serial reply
+        /// ("error: Not homed"), so the subscribers of <see cref="CommandRefused"/> do not depend on the transport.
+        /// </summary>
+        public void InjectCommandRefusal(string reply)
+        {
+            if (string.IsNullOrWhiteSpace(reply)) { return; }
+
+            Logger.Warning($"[MLAstro] Error response: {reply}");
+            RaiseCommandRefused(reply);
+        }
+
+        private void RaiseCommandRefused(string reply)
+        {
+            try { CommandRefused?.Invoke(this, reply.Trim()); }
+            catch (Exception ex) { Logger.Warning($"[MLAstro] A command-refused handler failed: {ex.Message}"); }
         }
 
         private void ResolvePendingCommand(bool success)
@@ -2215,6 +2251,10 @@ namespace MLAstroRPA.Services
                             {
                                 // Kept for the broker side: it reads the device STATUS from here (ready/busy).
                                 LastTelemetry = telemetryData;
+                                if (telemetryData.HasHomeStatus)
+                                {
+                                    IsDeviceHomed = telemetryData.IsHomed;
+                                }
                                 Logger.Info($"[MLAstro] Telemetry parsed - Status: {telemetryData.Status}, AzPos: {telemetryData.AzPosition}, AltPos: {telemetryData.AltPosition}");
                                 InvokeOnUiThread(() => TelemetryDataReceived?.Invoke(this, new TelemetryDataEventArgs(telemetryData)));
                             }
@@ -2635,7 +2675,10 @@ namespace MLAstroRPA.Services
                         // Home status (Read-Only from hardware)
                         case "Home":
                             if (int.TryParse(value, out var home))
+                            {
                                 data.IsHomed = home == 1;
+                                data.HasHomeStatus = true;
+                            }
                             break;
 
                         // Alignment directions (Read/Write)
@@ -2697,6 +2740,8 @@ namespace MLAstroRPA.Services
         /// <summary>RSSI of the STA link in dBm (token WRs / WebSocket field `rssi`; -1000 = not connected / no reading).</summary>
         public int Rssi { get; set; } = -1000;
         public bool IsHomed { get; set; }
+        /// <summary>True when this line carried the Home token, so <see cref="IsHomed"/> is a real reading.</summary>
+        public bool HasHomeStatus { get; set; }
 
         // Mode
         public bool IsRelativeMode { get; set; }

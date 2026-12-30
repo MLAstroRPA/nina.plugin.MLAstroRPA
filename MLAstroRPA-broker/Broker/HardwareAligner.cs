@@ -22,12 +22,35 @@ namespace MLAstroRPA.Broker
         private readonly object _gate = new object();
         private TaskCompletionSource<string> _pendingCompletion;
 
+        /// <summary>
+        /// The firmware answers a refused align at once, before any motion. A refusal that comes later, or after the
+        /// axes were seen busy, belongs to another command (a jog pressed meanwhile) and must not fail the move.
+        /// </summary>
+        private static readonly TimeSpan RefusalWindow = TimeSpan.FromSeconds(3);
+
+        /// <summary>Completes the pending move when the firmware refused it (never a firmware completion token).</summary>
+        private const string RefusedResult = "REFUSED";
+
+        private DateTime _alignSentUtc;
+        private bool _sawBusySinceSend;
+        private string _pendingRefusal;
+
         public HardwareAligner(SerialConnectionService serial)
         {
             _serial = serial ?? throw new ArgumentNullException(nameof(serial));
             _serial.CompletionReceived += OnCompletionReceived;
+            _serial.CommandRefused += OnCommandRefused;
             _serial.TelemetryDataReceived += OnTelemetryDataReceived;
         }
+
+        /// <summary>Home status the firmware reported on the current link, or null while no reading came in yet.</summary>
+        public bool? IsHomed => _serial.IsConnected ? _serial.IsDeviceHomed : null;
+
+        /// <summary>
+        /// The firmware reply that refused the last <see cref="AlignAsync"/> ("error: Not homed", ...), or null when
+        /// the last move was not refused.
+        /// </summary>
+        public string LastAlignRefusal { get; private set; }
 
         /// <summary>True when the hardware link is up (serial or wireless).</summary>
         public bool IsConnected => _serial.IsConnected;
@@ -140,6 +163,14 @@ namespace MLAstroRPA.Broker
                 idleSinceUtc = DateTime.UtcNow;
             }
 
+            if (IsMotionStatus(_serial.DeviceStatus))
+            {
+                lock (_gate)
+                {
+                    if (_pendingCompletion != null) { _sawBusySinceSend = true; }
+                }
+            }
+
             var ready = IsHardwareReady;
             if (ready == lastReadiness)
             {
@@ -172,6 +203,7 @@ namespace MLAstroRPA.Broker
         /// </summary>
         public async Task<bool> AlignAsync(CorrectionPlan plan, CancellationToken token)
         {
+            LastAlignRefusal = null;
             if (plan == null || !plan.HasMove) { return true; }
 
             if (!_serial.IsConnected)
@@ -189,6 +221,9 @@ namespace MLAstroRPA.Broker
             lock (_gate)
             {
                 _pendingCompletion = completion;
+                _pendingRefusal = null;
+                _sawBusySinceSend = false;
+                _alignSentUtc = DateTime.UtcNow;
             }
 
             try
@@ -218,6 +253,15 @@ namespace MLAstroRPA.Broker
                     Logger.Warning("[MLAstro][Broker] ALIGN was aborted before the firmware reported completion.");
                     return false;
                 }
+                if (reported == RefusedResult)
+                {
+                    string refusal;
+                    lock (_gate) { refusal = _pendingRefusal; }
+                    LastAlignRefusal = refusal;
+                    Logger.Warning($"[MLAstro][Broker] ALIGN was refused by the firmware ({refusal}); the axes did not move.");
+                    return false;
+                }
+
                 Logger.Info($"[MLAstro][Broker] ALIGN completed ({reported}).");
                 return true;
             }
@@ -349,9 +393,55 @@ namespace MLAstroRPA.Broker
                                        completionType));
         }
 
+        /// <summary>Ends the waiting align at once when the firmware refused it (see <see cref="RefusalWindow"/>).</summary>
+        private void OnCommandRefused(object sender, string reply)
+        {
+            if (!IsAlignRefusal(reply)) { return; }
+
+            TaskCompletionSource<string> pending;
+            lock (_gate)
+            {
+                pending = _pendingCompletion;
+                if (pending == null) { return; }
+
+                if (_sawBusySinceSend || IsMotionStatus(_serial.DeviceStatus) || DateTime.UtcNow - _alignSentUtc > RefusalWindow)
+                {
+                    Logger.Info($"[MLAstro][Broker] Firmware reply \"{reply}\" ignored: the running ALIGN already started, so it refused another command.");
+                    return;
+                }
+
+                _pendingRefusal = reply;
+            }
+
+            pending.TrySetResult(RefusedResult);
+        }
+
+        /// <summary>
+        /// Firmware states in which an axis is turning. ERROR and the *_COMPLETED states are not: a refusal can come
+        /// while the status line still shows them.
+        /// </summary>
+        private static bool IsMotionStatus(string status) =>
+            string.Equals(status, "MOVING", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "ALIGNING", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "HOMING", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "CALIBRATING", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>The replies with which the firmware refuses an align before moving (SerialControl.cpp).</summary>
+        internal static bool IsAlignRefusal(string reply)
+        {
+            if (string.IsNullOrWhiteSpace(reply) || !reply.StartsWith("error", StringComparison.OrdinalIgnoreCase)) { return false; }
+
+            return reply.IndexOf("Not homed", StringComparison.OrdinalIgnoreCase) >= 0
+                   || reply.IndexOf("Soft Limit", StringComparison.OrdinalIgnoreCase) >= 0
+                   || reply.IndexOf("Hard Limit", StringComparison.OrdinalIgnoreCase) >= 0
+                   || reply.IndexOf("System Locked", StringComparison.OrdinalIgnoreCase) >= 0
+                   || reply.IndexOf("Busy", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         public void Dispose()
         {
             _serial.CompletionReceived -= OnCompletionReceived;
+            _serial.CommandRefused -= OnCommandRefused;
             lock (_gate)
             {
                 _pendingCompletion?.TrySetCanceled();

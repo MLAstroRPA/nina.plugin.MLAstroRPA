@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## 3.3.2.0 — 2026-12-30
+
+- Fixed — the older toasts are closed on the UI thread right before the controller asks TPPA to complete the session, so the "AUTO PA COMPLETED!" toast TPPA shows next is the one the operator reads; TPPA no longer closes them itself, because doing so from its sequencer thread threw while a toast was open and failed the completed run (isbeorn/nina.plugin.polaralignment#32)
+- Fixed — a polar alignment on an RPA that is not homed ends at once with "MLAstro RPA is not homed" and where to set the home, instead of a different error on every run: over WiFi the refused moves were taken as completed and the solve noise was read as a wrong direction (which could also flip the stored software reverse direction), over the cable the run waited 90 s for a completion that never came
+- Fixed — an align the firmware refuses (not homed, soft limit, system locked, busy) ends the move at once with that reason instead of measuring as if the axes had moved; a move that really runs in the wrong direction is still detected
+
 ## 3.3.1.0 — 2026-11-03
 
 - Changed — the installer ships `NINA.Plugins.PolarAlignment.dll` 2.2.8.1: the imaging-tab tool now follows the plugin defaults (alignment tolerance, move rate, target distance, search radius, east direction) as soon as they are edited in the options instead of only after a restart, and the default plate-solve search radius is 30 degrees, the minimum the setting accepts
