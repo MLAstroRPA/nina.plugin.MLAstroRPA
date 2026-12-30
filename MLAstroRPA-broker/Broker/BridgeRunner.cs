@@ -1105,6 +1105,15 @@ namespace MLAstroRPA.Broker
                     }
                 }
 
+                if (_aligner.IsHomed == false)
+                {
+                    // The firmware would refuse every correction, so the run ends before TPPA captures the reference frames.
+                    Logger.Warning("[MLAstro][Broker] The hardware is not homed when the session started; the session is cancelled.");
+                    SetStatus("Not homed - the alignment run cannot start");
+                    await AbortSessionAsync(BridgeReason.ControllerFault, NotHomedNote).ConfigureAwait(false);
+                    return;
+                }
+
                 reportReady = true;
             }
             catch (Exception ex)
@@ -1411,6 +1420,16 @@ namespace MLAstroRPA.Broker
                 return;
             }
 
+            if (_aligner.IsHomed == false)
+            {
+                // A home that was reset during the run: the firmware would refuse the move.
+                Logger.Warning($"[MLAstro][Broker] The hardware is not homed; alignment move {_moveCounter} is not sent.");
+                StopKeepAlive();
+                ClearWindow();
+                await AbortSessionAsync(BridgeReason.ControllerFault, NotHomedNote).ConfigureAwait(false);
+                return;
+            }
+
             var aligned = await _aligner.AlignAsync(plan, token).ConfigureAwait(false);
             if (!aligned)
             {
@@ -1437,6 +1456,14 @@ namespace MLAstroRPA.Broker
                     // reason (with the recovery steps) a moment from now. Raising the generic "move did not
                     // complete" fault here would win the race and hide the real cause from the operator.
                     Logger.Info($"[MLAstro][Broker] The alignment move {_moveCounter} failed while a firmware error was being collected: leaving the cancel to the error handler.");
+                    return;
+                }
+
+                var refusal = _aligner.LastAlignRefusal;
+                if (refusal != null)
+                {
+                    // The axes did not turn: measuring now would read the solve noise as a wrong direction.
+                    await EndAfterRefusedMoveAsync(refusal).ConfigureAwait(false);
                     return;
                 }
 
@@ -1909,6 +1936,64 @@ namespace MLAstroRPA.Broker
             Logger.Error($"[MLAstro][Broker] Wrong direction detected on {axisName}: {note}");
             await AbortSessionAsync(BridgeReason.ControllerFault, note).ConfigureAwait(false);
             return true;
+        }
+
+        /// <summary>Note of the cancel when the hardware is not homed.</summary>
+        private static string NotHomedNote =>
+            string.Join(Environment.NewLine,
+                        "MLAstro RPA is not homed, so it refuses every alignment move.",
+                        "Set the home in the MLAstro RPA Web UI (CONFIG -> Admin Config -> SET HOME), then run the polar alignment again.");
+
+        /// <summary>
+        /// How long a refused move waits for the firmware error line of the same refusal (soft limit, locked system):
+        /// that line names the axis and brings the recovery steps, so its cancel is the better one to show.
+        /// </summary>
+        private static readonly TimeSpan RefusalErrorLineWait = TimeSpan.FromMilliseconds(1200);
+
+        /// <summary>
+        /// Ends the session after the firmware refused alignment move <see cref="_moveCounter"/>. A refusal that also
+        /// raised a firmware error code is left to the error cancel; any other one is cancelled here with its reason.
+        /// </summary>
+        private async Task EndAfterRefusedMoveAsync(string refusal)
+        {
+            StopKeepAlive();
+            ClearWindow();
+
+            var deadline = DateTime.UtcNow + RefusalErrorLineWait;
+            while (DateTime.UtcNow < deadline && !IsDriverErrorCancelArmed && IsSessionRunning)
+            {
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+
+            if (IsDriverErrorCancelArmed || !IsSessionRunning)
+            {
+                Logger.Info($"[MLAstro][Broker] The alignment move {_moveCounter} was refused ({refusal}); the firmware error cancel reports it.");
+                return;
+            }
+
+            Logger.Error($"[MLAstro][Broker] The alignment move {_moveCounter} was refused by the hardware ({refusal}); the session is cancelled.");
+            await AbortSessionAsync(BridgeReason.ControllerFault, DescribeRefusal(refusal)).ConfigureAwait(false);
+        }
+
+        /// <summary>The note of the cancel for a refused move, by the firmware reply that refused it.</summary>
+        private static string DescribeRefusal(string refusal)
+        {
+            if (refusal.IndexOf("Not homed", StringComparison.OrdinalIgnoreCase) >= 0) { return NotHomedNote; }
+            if (refusal.IndexOf("Soft Limit", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "The alignment target is outside the soft limit, so MLAstro RPA refused the move." + Environment.NewLine + SoftLimitRecovery;
+            }
+            if (refusal.IndexOf("System Locked", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "MLAstro RPA is locked by a driver error and refused the move." + Environment.NewLine +
+                       "Press RESET ERROR on the MLAstro plugin, then run the polar alignment again.";
+            }
+            if (refusal.IndexOf("Busy", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "MLAstro RPA was still moving and refused the alignment move." + Environment.NewLine +
+                       "Wait until both axes stand still, then run the polar alignment again.";
+            }
+            return $"MLAstro RPA refused the alignment move ({refusal}).";
         }
 
         private async Task PublishFaultAndEndAsync(string reason, string detail)

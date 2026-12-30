@@ -644,6 +644,17 @@ namespace MLAstroRPA.Services
                     // System log -> so the plugin table always matches the Web UI System Log table.
                     AppendLog($"ALERT: {alert}");
 
+                    // A refused align leaves the firmware READY, so the READY fallback below would report it as
+                    // completed. The refusal comes before any motion ("Soft Limit Reached!" comes while moving), so
+                    // only an align not seen busy yet can be the refused one.
+                    var refusal = _alignInFlight && !_sawBusySinceAlign ? AlignRefusalReply(alert) : null;
+                    if (refusal != null)
+                    {
+                        _alignInFlight = false;
+                        _sawBusySinceAlign = false;
+                        _serial.InjectCommandRefusal(refusal);
+                    }
+
                     // LIMIT-RELATED warnings (soft/hard limit, refused align/relative) do NOT
                     // raise a toast any more: the firmware already reports the SAME event as an error code in the ERROR telemetry
                     // (AzSL/AlSL/AzHL/AlHL/RfJog*/RfAln*) -> jogging into a soft limit used to show two dialogs
@@ -974,7 +985,11 @@ namespace MLAstroRPA.Services
                 _apIp = apIp;
             }
             AddToken(tokens, "APrd", ApReady ? "1" : "0");
-            AddToken(tokens, "Home", TryGetBool(root, "homed", out var homed) && homed ? "1" : "0");
+            // A frame without `homed` must not read as "not homed": the broker would refuse to start the alignment.
+            if (TryGetBool(root, "homed", out var homed))
+            {
+                AddToken(tokens, "Home", homed ? "1" : "0");
+            }
 
             if (TryGetDouble(root, "pos_az", out var posAz))
                 AddToken(tokens, "AzPH", posAz.ToString("0.#####", CultureInfo.InvariantCulture));
@@ -1679,6 +1694,20 @@ namespace MLAstroRPA.Services
         /// </summary>
         private static bool IsLimitAlert(string alert)
             => alert.Contains("limit", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The serial reply that matches an `alert` the firmware sends when it refuses an align (see the `align`
+        /// command in WebControl.cpp), or null when the alert is not such a refusal.
+        /// </summary>
+        internal static string? AlignRefusalReply(string alert)
+        {
+            if (string.IsNullOrWhiteSpace(alert)) { return null; }
+            if (alert.Contains("Not homed", StringComparison.OrdinalIgnoreCase)) { return "error: Not homed"; }
+            if (alert.Contains("Result out of limit", StringComparison.OrdinalIgnoreCase)) { return "error: Soft Limit"; }
+            if (alert.Contains("System Locked", StringComparison.OrdinalIgnoreCase)) { return "error: System Locked"; }
+            if (alert.Contains("Motion is active or stopping", StringComparison.OrdinalIgnoreCase)) { return "error: Busy"; }
+            return null;
+        }
 
         /// <summary>Pushes a reply line "as if it came from the device" into the pipeline (and the ISerialLink adapter).</summary>
         private void InjectDeviceLine(string line)
